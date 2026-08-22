@@ -1,0 +1,6 @@
+* SPDX-License-Identifier: GPL-3.0-or-later
+* Container first-run bootstrap
+V1 out 0 1
+R1 out 0 1k
+.op
+.end

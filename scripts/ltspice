@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -euo pipefail
+
+readonly runner_version=0.1.0
+readonly ltspice_version=26.0.2
+readonly image=localhost/ltspice-linux:26.0.2
+readonly expected_installer_sha=485dabd2d7d8293de733a399719f6538efda4a54b48b181a14e07271186984d3
+readonly minimum_build_free_kib=$((6 * 1024 * 1024))
+readonly podman_bin=${PODMAN_BIN:-podman}
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+readonly script_dir
+repo_root=$(cd -- "$script_dir/.." && pwd -P)
+readonly repo_root
+readonly container_source="$repo_root/container"
+
+usage() {
+  cat >&2 <<'EOF'
+usage: scripts/ltspice build INSTALLER
+       scripts/ltspice version
+       scripts/ltspice run DECK
+       scripts/ltspice batch DIRECTORY
+       scripts/ltspice storage
+EOF
+  exit 2
+}
+
+fail() {
+  echo "ltspice: $1" >&2
+  exit "${2:-1}"
+}
+
+require_podman() {
+  command -v "$podman_bin" >/dev/null 2>&1 \
+    || fail "Podman executable not found: $podman_bin" 2
+}
+
+image_id() {
+  "$podman_bin" image inspect "$image" --format '{{.Id}}'
+}
+
+require_image() {
+  image_id >/dev/null 2>&1 \
+    || fail "image $image is not available; build it first" 2
+}
+
+require_deck() {
+  local deck=$1
+  [[ -f "$deck" && -r "$deck" ]] || fail "deck is not a readable file: $deck" 2
+  [[ ${deck##*.} == cir ]] || fail "deck must have a .cir extension: $deck" 2
+}
+
+file_hash_or_absent() {
+  local path=$1
+  if [[ -s "$path" ]]; then
+    sha256sum "$path" | awk '{print $1}'
+  else
+    printf 'absent\n'
+  fi
+}
+
+write_provenance() {
+  local deck=$1
+  local status=$2
+  local reason=$3
+  local started_utc=$4
+  local finished_utc=$5
+  local deck_stem=${deck%.cir}
+  local log_file="${deck_stem}.log"
+  local raw_file="${deck_stem}.raw"
+  local sidecar="${deck_stem}.ltspice-run.txt"
+  local sidecar_tmp
+  local resolved_image_id
+
+  resolved_image_id=$(image_id 2>/dev/null || printf 'unavailable')
+  sidecar_tmp=$(mktemp "${sidecar}.tmp.XXXXXX")
+  {
+    printf 'schema=1\n'
+    printf 'status=%s\n' "$status"
+    printf 'reason=%s\n' "$reason"
+    printf 'runner_version=%s\n' "$runner_version"
+    printf 'image_ref=%s\n' "$image"
+    printf 'image_id=%s\n' "$resolved_image_id"
+    printf 'ltspice_version=%s\n' "$ltspice_version"
+    printf 'installer_sha256=%s\n' "$expected_installer_sha"
+    printf 'deck_sha256=%s\n' "$(file_hash_or_absent "$deck")"
+    printf 'log_sha256=%s\n' "$(file_hash_or_absent "$log_file")"
+    printf 'raw_sha256=%s\n' "$(file_hash_or_absent "$raw_file")"
+    printf 'started_utc=%s\n' "$started_utc"
+    printf 'finished_utc=%s\n' "$finished_utc"
+  } >"$sidecar_tmp"
+  mv -f -- "$sidecar_tmp" "$sidecar"
+}
+
+log_has_fatal_error() {
+  local log_file=$1
+  grep -Eiq "fatal error|error on line|unknown circuit element|can't find definition of model|could not open|missing model" "$log_file"
+}
+
+run_one() {
+  local deck=$1
+  local directory
+  local filename
+  local stem
+  local log_file
+  local log_before=absent
+  local log_after=absent
+  local started_utc
+  local finished_utc
+  local status=success
+  local reason=completed
+  local podman_status=0
+
+  require_deck "$deck"
+  deck=$(realpath "$deck")
+  directory=$(dirname "$deck")
+  filename=$(basename "$deck")
+  stem=${filename%.cir}
+  log_file="$directory/$stem.log"
+  [[ ! -e "$log_file" ]] || log_before=$(stat -c '%y:%s' "$log_file")
+  started_utc=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+
+  if "$podman_bin" run --rm \
+    --userns=keep-id:uid=1000,gid=1000 \
+    --volume "$directory:/work:Z" \
+    --workdir /work \
+    "$image" --run "/work/$filename"; then
+    podman_status=0
+  else
+    podman_status=$?
+    status=failure
+    reason=container_exit_nonzero
+  fi
+
+  [[ ! -e "$log_file" ]] || log_after=$(stat -c '%y:%s' "$log_file")
+  if [[ $status == success && ( ! -s "$log_file" || $log_after == "$log_before" ) ]]; then
+    status=failure
+    reason=fresh_log_missing
+  elif [[ $status == success ]] && log_has_fatal_error "$log_file"; then
+    status=failure
+    reason=ltspice_log_fatal_error
+  fi
+
+  finished_utc=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+  write_provenance "$deck" "$status" "$reason" "$started_utc" "$finished_utc"
+
+  if [[ $status == failure ]]; then
+    echo "ltspice: simulation failed for $deck ($reason, container_status=$podman_status)" >&2
+    return 1
+  fi
+  echo "ltspice: simulation completed: $deck"
+}
+
+build_image() {
+  local installer=$1
+  local actual_sha
+  local graph_root
+  local available_kib
+  local build_context
+
+  [[ -f "$installer" && -r "$installer" ]] \
+    || fail "installer is not a readable file: $installer" 2
+  installer=$(realpath "$installer")
+  actual_sha=$(sha256sum "$installer" | awk '{print $1}')
+  [[ $actual_sha == "$expected_installer_sha" ]] \
+    || fail "installer SHA-256 mismatch: $actual_sha"
+  if image_id >/dev/null 2>&1; then
+    fail "image $image already exists; refusing to overwrite it"
+  fi
+
+  graph_root=$("$podman_bin" info --format '{{.Store.GraphRoot}}')
+  [[ -n "$graph_root" && -d "$graph_root" ]] \
+    || fail "could not resolve Podman storage root"
+  available_kib=$(df -Pk "$graph_root" | awk 'NR == 2 {print $4}')
+  [[ $available_kib =~ ^[0-9]+$ ]] || fail "could not determine free Podman storage space"
+  (( available_kib >= minimum_build_free_kib )) \
+    || fail "Podman storage has less than 6 GiB free"
+
+  build_context=$(mktemp -d "${TMPDIR:-/tmp}/ltspice-linux-build.XXXXXX")
+  trap 'rm -rf -- "$build_context"' EXIT
+  cp "$container_source/Containerfile" "$build_context/Containerfile"
+  cp "$container_source/entrypoint.sh" "$build_context/entrypoint.sh"
+  cp "$container_source/bootstrap.sh" "$build_context/bootstrap.sh"
+  cp "$container_source/bootstrap.cir" "$build_context/bootstrap.cir"
+  cp "$installer" "$build_context/LTspice64.msi"
+
+  "$podman_bin" build \
+    --layers=false \
+    --force-rm=true \
+    --rm=true \
+    --pull=missing \
+    --tag "$image" \
+    "$build_context"
+  rm -rf -- "$build_context"
+  trap - EXIT
+  echo "ltspice: built $image"
+}
+
+show_version() {
+  local resolved_image_id
+  require_image
+  resolved_image_id=$(image_id)
+  printf 'runner_version=%s\n' "$runner_version"
+  printf 'image_ref=%s\n' "$image"
+  printf 'image_id=%s\n' "$resolved_image_id"
+  "$podman_bin" run --rm \
+    --userns=keep-id:uid=1000,gid=1000 \
+    "$image" --version
+}
+
+run_batch() {
+  local directory=$1
+  local deck
+  local passed=0
+  local failed=0
+  local total=0
+  local summary
+  local summary_tmp
+  local -a decks=()
+
+  [[ -d "$directory" ]] || fail "batch path is not a directory: $directory" 2
+  directory=$(realpath "$directory")
+  mapfile -d '' decks < <(find "$directory" -maxdepth 1 -type f -name '*.cir' -print0 | sort -z)
+  (( ${#decks[@]} > 0 )) || fail "batch directory contains no .cir decks: $directory" 2
+
+  for deck in "${decks[@]}"; do
+    ((total += 1))
+    if run_one "$deck"; then
+      ((passed += 1))
+    else
+      ((failed += 1))
+    fi
+  done
+
+  summary="$directory/ltspice-batch-summary.txt"
+  summary_tmp=$(mktemp "$directory/.ltspice-batch-summary.XXXXXX")
+  {
+    printf 'schema=1\n'
+    printf 'total=%d\n' "$total"
+    printf 'passed=%d\n' "$passed"
+    printf 'failed=%d\n' "$failed"
+  } >"$summary_tmp"
+  mv -f -- "$summary_tmp" "$summary"
+  printf 'ltspice: batch total=%d passed=%d failed=%d\n' "$total" "$passed" "$failed"
+  (( failed == 0 ))
+}
+
+show_storage() {
+  local resolved_image_id=absent
+  if resolved_image_id=$(image_id 2>/dev/null); then
+    :
+  else
+    resolved_image_id=absent
+  fi
+  printf 'image_ref=%s\n' "$image"
+  printf 'image_id=%s\n' "$resolved_image_id"
+  "$podman_bin" ps -a --filter "ancestor=$image"
+  "$podman_bin" system df
+}
+
+require_podman
+command=${1:-}
+case "$command" in
+  build)
+    [[ $# -eq 2 ]] || usage
+    build_image "$2"
+    ;;
+  version)
+    [[ $# -eq 1 ]] || usage
+    show_version
+    ;;
+  run)
+    [[ $# -eq 2 ]] || usage
+    require_image
+    run_one "$2"
+    ;;
+  batch)
+    [[ $# -eq 2 ]] || usage
+    require_image
+    run_batch "$2"
+    ;;
+  storage)
+    [[ $# -eq 1 ]] || usage
+    show_storage
+    ;;
+  *)
+    usage
+    ;;
+esac

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+*.exe
+*.msi
+*.log
+*.raw
+*.ltspice-run.txt
+ltspice-batch-summary.txt
+
+.cache/
+build/
+dist/

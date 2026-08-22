@@ -1,0 +1,8 @@
+* SPDX-License-Identifier: GPL-3.0-or-later
+* Portable RC transient baseline for LTspice and ngspice
+Vstep in 0 PULSE(0 1 0 1n 1n 10m 20m)
+Rin in out 1k
+Cout out 0 1u IC=0
+.tran 1u 5m 0 1u uic
+.meas tran t63 WHEN V(out)=0.632120558 RISE=1
+.end

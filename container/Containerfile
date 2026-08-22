@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+FROM docker.io/library/debian:trixie-slim@sha256:9bb8a3626890e084ab54e888fdd7c4b6d2f119071cd4c5dc5fecb4d73062aa5f
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+LABEL org.opencontainers.image.title="ltspice-linux" \
+      org.opencontainers.image.description="Headless LTspice compatibility runner for Linux" \
+      org.opencontainers.image.version="26.0.2" \
+      io.ltspice-linux.managed="true" \
+      io.ltspice-linux.ltspice-installer-sha256="485dabd2d7d8293de733a399719f6538efda4a54b48b181a14e07271186984d3"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        fonts-wine \
+        libxi6 \
+        libxinerama1 \
+        msitools \
+        wine \
+        wine64 \
+        xauth \
+        xdotool \
+        xvfb \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY LTspice64.msi /opt/LTspice64.msi
+
+RUN mkdir -p /opt/extracted \
+    && msiextract -C /opt/extracted /opt/LTspice64.msi >/dev/null \
+    && mv '/opt/extracted/APPDIR:.' /opt/ltspice \
+    && rm -rf /opt/extracted /opt/LTspice64.msi
+
+RUN useradd --create-home --uid 1000 ltspice
+
+COPY entrypoint.sh /usr/local/bin/ltspice-entrypoint
+COPY bootstrap.sh /usr/local/bin/ltspice-bootstrap
+RUN chmod 0755 /usr/local/bin/ltspice-entrypoint /usr/local/bin/ltspice-bootstrap
+
+USER ltspice
+ENV HOME=/home/ltspice \
+    WINEPREFIX=/home/ltspice/.wine \
+    WINEDEBUG=-all \
+    WINEDLLOVERRIDES=mscoree,mshtml= \
+    LTSPICE_VERSION=26.0.2 \
+    LTSPICE_INSTALLER_SHA256=485dabd2d7d8293de733a399719f6538efda4a54b48b181a14e07271186984d3 \
+    LTSPICE_BASE_IMAGE_DIGEST=sha256:9bb8a3626890e084ab54e888fdd7c4b6d2f119071cd4c5dc5fecb4d73062aa5f
+
+RUN xvfb-run -a wineboot --init
+COPY --chown=ltspice:ltspice bootstrap.cir /home/ltspice/bootstrap.cir
+RUN /usr/local/bin/ltspice-bootstrap
+
+WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/ltspice-entrypoint"]
