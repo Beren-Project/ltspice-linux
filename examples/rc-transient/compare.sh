@@ -24,8 +24,20 @@ ngspice -b -o "$work_root/ngspice/rc.log" "$work_root/ngspice/rc.cir" >/dev/null
 
 extract_t63() {
   local log_file=$1
-  sed -nE 's/^[[:space:]]*[Tt]63[[:space:]]*[:=][[:space:]]*([-+0-9.eE]+).*/\1/p' "$log_file" \
-    | head -1
+  awk '
+    tolower($1) ~ /^t63:?$/ {
+      for (field = 2; field <= NF; field += 1) {
+        if (toupper($field) == "AT" && field < NF) {
+          print $(field + 1)
+          exit
+        }
+        if ($field == "=" && field < NF) {
+          print $(field + 1)
+          exit
+        }
+      }
+    }
+  ' "$log_file"
 }
 
 ltspice_t63=$(extract_t63 "$work_root/ltspice/rc.log")
@@ -50,4 +62,3 @@ awk -v lt="$ltspice_t63" -v ng="$ngspice_t63" -v expected="$analytic_t63" -v tol
 '
 
 printf 'comparison=pass\n'
-

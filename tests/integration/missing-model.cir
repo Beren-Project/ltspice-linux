@@ -1,0 +1,8 @@
+* SPDX-License-Identifier: GPL-3.0-or-later
+* Deliberately invalid model reference for LTspice error propagation
+Vdrain drain 0 10
+Vgate gate 0 5
+Mmissing drain gate 0 0 MODEL_THAT_DOES_NOT_EXIST
+.op
+.end
+
